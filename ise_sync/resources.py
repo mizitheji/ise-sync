@@ -57,6 +57,14 @@ RESOURCES: dict[str, ResourceDef] = {
         ers_path="networkdevice",
         wrapper_key="NetworkDevice",
     ),
+    # Allowed Protocols services. Policy sets reference one by name in
+    # `serviceName`, so these must be synced before policy sets or the
+    # create fails with "PolicySet Service name doesn't exist".
+    "allowed_protocols": ResourceDef(
+        key="allowed_protocols",
+        ers_path="allowedprotocols",
+        wrapper_key="AllowedProtocols",
+    ),
 }
 
 # --- POLICY SETS (Open API, confirmed working on 3.1+ including 3.4) ---
@@ -100,11 +108,11 @@ ADVANCED_RESOURCES: dict[str, ResourceDef] = {
     # identity group membership, custom attributes.
     #
     # ERS never returns "password" on GET (write-only, security) but
-    # requires it on POST create. Effect: diff/pull work fine; a
-    # --apply CREATE of a brand-new user fails with a missing-field
-    # error from ISE itself rather than silently setting a blank/guessed
-    # password (safe failure, not a bug to work around); an UPDATE never
-    # touches password since it's stripped from every push regardless.
+    # requires it on POST create. Effect: diff/pull work fine; --apply
+    # SKIPS creating brand-new users (with a warning) unless
+    # --new-user-password-env supplies an explicit temporary password -
+    # never a blank/guessed one. An UPDATE never touches password since
+    # it's stripped from every push regardless.
     "internal_users": ResourceDef(
         key="internal_users",
         ers_path="internaluser",

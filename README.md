@@ -80,38 +80,55 @@ export ISE_DR_PASS='your-password'
 
 ## 🛠️ Usage
 
+### ⭐ Everyday use
+
+Set your usual direction once in `config.yaml`:
+
+```yaml
+defaults:
+  from: hq-pan
+  to: dr-standalone
+  include_advanced: false   # true = always include policy sets + internal users
+```
+
+Then a sync is one command:
+
+```bash
+python -m ise_sync sync
+```
+
+It fetches both nodes, shows the plan, and asks **`Apply these changes to 'dr-standalone' now? [y/N]`**. Press Enter (or anything but `y`) and nothing is written.
+
+| Flag | Meaning |
+|---|---|
+| `-f NODE` / `--from NODE` | source node (overrides `defaults.from`) |
+| `-t NODE` / `--to NODE` | target node (overrides `defaults.to`) |
+| `-a` / `--include-advanced` | also policy sets + internal users (`--no-include-advanced` turns it off) |
+| `--delete` | also offer to delete objects that exist only on the target (asks separately) |
+| `--apply` | apply without asking — for scripts and cron |
+| `-y` | with `--delete`: skip the deletion prompt |
+
+```bash
+python -m ise_sync sync -a                   # include policy sets + internal users
+python -m ise_sync sync -f dr-standalone -t hq-pan   # other direction
+python -m ise_sync sync --delete             # also clean up extras on the target
+```
+
+When there is no terminal (cron, CI, piped output), `sync` without `--apply` only prints the plan, as before.
+
 ### 🔍 diff — read-only, never writes anything
 
 ```bash
-# compare any two nodes by their name in config.yaml
-python -m ise_sync.cli diff --from hq-pan --to dr-standalone
-python -m ise_sync.cli diff --from dr-standalone --to hq-pan
-python -m ise_sync.cli diff --from hq-pan --to lab
+python -m ise_sync diff                      # uses defaults
+python -m ise_sync diff -f hq-pan -t lab     # any two nodes from config.yaml
 ```
 
-### 🔁 sync — dry run by default
+### 🤖 Scripts, cron and CI
 
 ```bash
-# shows the plan, writes nothing
-python -m ise_sync.cli sync --from hq-pan --to dr-standalone
-
-# preview sync including deletions without modifying anything
-python -m ise_sync.cli sync --from hq-pan --to dr-standalone --delete
-
-# actually push creates and updates (leaves extra objects in target untouched) ✅
-python -m ise_sync.cli sync --from hq-pan --to dr-standalone --apply
-
-# push creates/updates AND delete extra target objects (with verification & confirmation prompt) 🗑️
-python -m ise_sync.cli sync --from hq-pan --to dr-standalone --apply --delete
-
-# auto-confirm deletion prompt (useful for non-interactive / automated pipelines)
-python -m ise_sync.cli sync --from hq-pan --to dr-standalone --apply --delete -y
-```
-
-### 🤖 CI / drift checks
-
-```bash
-python -m ise_sync.cli diff --from hq-pan --to dr-standalone --exit-code   # rc 2 = drift found
+python -m ise_sync diff --exit-code          # rc 2 = drift found
+python -m ise_sync sync --apply              # push creates/updates, no prompt
+python -m ise_sync sync --apply --delete -y  # ...and delete extras, no prompt
 ```
 
 Exit codes: `0` ok · `1` error or any failed create/update/delete · `2` drift (`diff --exit-code` only).
@@ -124,17 +141,18 @@ Per-object detail requests run concurrently (default 8 per node) and both nodes 
 
 ```bash
 # export one node's full config to a JSON file (useful for git-tracked audit trail)
-python -m ise_sync.cli pull --node hq-pan --out snapshots/hq-pan.json
+python -m ise_sync pull --out snapshots/hq-pan.json             # node = defaults.from
+python -m ise_sync pull --node dr-standalone --out snapshots/dr.json
 git add snapshots/ && git commit -m "ISE snapshot $(date -I)"
 ```
 
 ### 🧩 Policy sets (opt-in)
 
-Add `--include-advanced` to include top-level policy set containers (name, rank, condition, state). Read the [Policy Sets](#-policy-sets) section before using `--apply` with this flag. ⚠️
+Add `-a` (`--include-advanced`) to include top-level policy set containers (name, rank, condition, state) and internal users. Read the [Policy Sets](#-policy-sets) section before applying with this flag. ⚠️
 
 ```bash
-python -m ise_sync.cli diff --from hq-pan --to dr-standalone --include-advanced
-python -m ise_sync.cli sync --from hq-pan --to dr-standalone --include-advanced --apply
+python -m ise_sync diff -a
+python -m ise_sync sync -a
 ```
 
 ### 📋 Example diff output
@@ -181,15 +199,24 @@ Objects are matched **by name** (not internal UUID) — two independently-built 
 | Downloadable ACLs | `downloadableacl` | |
 | Authorization Profiles | `authorizationprofile` | |
 | Network Devices | `networkdevice` | |
+| Allowed Protocols | `allowedprotocols` | referenced by policy sets (`serviceName`) |
 
 `internaluser` (Internal Users) is opt-in via `--include-advanced`, not part of the default table above — see Safety notes. 🔒
 
-**🔒 Passwords are never synced.** After syncing an `internal_users` create, set the password on the target node manually via the ISE GUI.
+**🔒 Passwords are never synced.** ERS never returns a user's password, and ISE requires one to create a user, so `--apply` **skips** internal users that are missing on the target and lists them in a warning. Either create them in the GUI, or give a temporary password explicitly:
+
+```bash
+export ISE_SYNC_TEMP_PW='Str0ng-Temp-Passw0rd!'    # or put it in .env; must meet the target's password policy
+python -m ise_sync sync --from hq-pan --to dr-standalone --include-advanced --apply \
+    --new-user-password-env ISE_SYNC_TEMP_PW
+```
+
+Users created this way get that password and are flagged to change it at next login. Updates to existing users never touch passwords.
 
 **🗑️ Deletions are opt-in, verified, and interactive.** Objects in the target that have no matching source object appear as "extra in target" and are left untouched by default (`--apply` only creates and updates). To delete extra target objects:
 - Both `--apply` **and** `--delete` must be passed:
   ```bash
-  python -m ise_sync.cli sync --from hq-pan --to dr-standalone --apply --delete
+  python -m ise_sync sync --from hq-pan --to dr-standalone --apply --delete
   ```
 - **Pre-deletion verification:** Before any delete requests are executed, `ise-sync` displays a dedicated verification table detailing all objects marked for deletion (grouped by resource type with object name and ID).
 - **Interactive confirmation:** Prompts `Are you sure you want to permanently delete these N object(s)? [y/N]`. If declined or interrupted, no objects are touched.
@@ -225,6 +252,8 @@ Enable Open API separately: **Administration › System › Settings › API Set
 **⛔ What it deliberately does NOT cover:** the authentication and authorization *rules* nested inside each set. Auto-pushing rule changes is where this tool stops: rule order and exception handling are the highest blast-radius part of ISE to get wrong via a blind automated push.
 
 **🛡️ Built-in "Default" policy set:** Every ISE deployment has a permanent, system-managed fallback policy set named `Default`. It matches all traffic without conditions and is pinned to the bottom of the list. `ise-sync` automatically protects `Default`: its rank is managed dynamically by ISE as you add/reorder custom sets, so `ise-sync` ignores artificial rank differences on `Default` and avoids sending invalid or destructive updates against the system fallback.
+
+**🔢 Evaluation order:** ranks are compared *relatively* — adding one set on the source doesn't flag every set below it as changed. On `--apply`, new sets are created and then the target's order is fixed to match the source, one move at a time. The order is then re-read and checked. Sets that exist only on the target stay directly below the set that currently precedes them.
 
 **➡️ Safe order:** sync the default resources first (NDGs, identity groups, authz profiles, ACLs, network devices) — policy sets reference those by name, so getting the flat objects in sync first avoids dangling references on the target.
 

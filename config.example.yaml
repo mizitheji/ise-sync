@@ -14,8 +14,18 @@
 #   4 nodes  →  site-a + site-b + site-c + site-d
 #
 # Any two nodes can be compared or synced:
-#   python -m ise_sync.cli diff --from hq-pan --to dr-pan
-#   python -m ise_sync.cli sync --from hq-pan --to dr-pan --apply
+#   python -m ise_sync diff --from hq-pan --to dr-pan
+#   python -m ise_sync sync --from hq-pan --to dr-pan
+
+# ── Defaults ────────────────────────────────────────────────────────────────
+# Used when --from / --to / --include-advanced are left off the command line,
+# so your usual sync is just:   python -m ise_sync sync
+# Flags on the command line always win.
+defaults:
+  from: hq-pan
+  to: dr-standalone
+  include_advanced: false     # true = always include policy sets + internal users
+                              # (turn off for one run with --no-include-advanced)
 
 # Concurrent detail requests per node (default 8). Lower it (or use --workers 1)
 # if ISE ERS returns HTTP 429 / rate-limit errors.
@@ -82,6 +92,7 @@ sync_resources:
   - downloadable_acls
   - authorization_profiles
   - network_devices
+  - allowed_protocols       # policy sets reference these by name
 
 
 # ── Advanced / opt-in resources ──────────────────────────────────────────────
@@ -89,9 +100,9 @@ sync_resources:
 # Only included when you pass --include-advanced on the CLI.
 #
 # internal_users: actual account objects (not identity GROUPS - see
-# identity_groups above). ERS never returns password on GET, so a create
-# push will fail with a missing-field error rather than silently setting
-# a blank/guessed password; updates never touch password either way.
+# identity_groups above). ERS never returns password on GET, so missing
+# users are skipped on sync unless you pass --new-user-password-env VAR
+# (temporary password, change at next login); updates never touch password.
 #
 # network_access_policy_sets / device_admin_policy_sets: top-level policy
 # set containers only (name, rank, condition, state) via Open API - NOT

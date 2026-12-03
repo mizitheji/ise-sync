@@ -17,10 +17,23 @@ class SyncPlan:
     to_update: list[tuple[dict, dict, dict]] = field(default_factory=list)  # (source_obj, target_obj, diff)
     unchanged: list[str] = field(default_factory=list)     # names
     extra_in_target: list[dict] = field(default_factory=list)  # exists in target, not source
+    # Ranked resources (policy sets) only: source evaluation order of every
+    # non-system, non-excluded object, name -> rank. Used by the apply step to
+    # reorder the target after creates.
+    source_rank: dict[str, int] = field(default_factory=dict)
 
     @property
     def has_drift(self) -> bool:
         return bool(self.to_create or self.to_update or self.extra_in_target)
+
+
+@dataclass
+class ApplyResult:
+    """What an --apply run actually did (as opposed to what the plan wanted)."""
+    created: int = 0
+    updated: int = 0
+    skipped: int = 0
+    failed: int = 0
 
 
 def _unwrap(obj: dict, rdef: ResourceDef) -> dict:
@@ -63,6 +76,17 @@ def _obj_name(obj: dict) -> str:
     return obj.get("name") or list(obj.values())[0].get("name", "?")
 
 
+def ranked_names(objs, rdef: ResourceDef) -> dict[str, int]:
+    """name -> rank for ranked objects (policy sets), in evaluation order.
+    The system Default set is left out: ISE pins it last and derives its rank."""
+    pairs = []
+    for o in objs:
+        body = _unwrap(o, rdef)
+        if isinstance(body.get("rank"), int) and not is_system_policy_set(rdef, body):
+            pairs.append((body["rank"], body["name"]))
+    return {name: rank for rank, name in sorted(pairs)}
+
+
 def build_plan(resource: str, rdef: ResourceDef, source_objs: list[dict],
                target_objs: list[dict], exclude_patterns: list[str]) -> SyncPlan:
     plan = SyncPlan(resource=resource)
@@ -78,6 +102,15 @@ def build_plan(resource: str, rdef: ResourceDef, source_objs: list[dict],
     src_by_name = _index(source_objs)
     tgt_by_name = _index(target_objs)
 
+    plan.source_rank = ranked_names(src_by_name.values(), rdef)
+    # Absolute ranks shift whenever a set is added/removed on one side, so
+    # compare *relative* order among the sets both nodes have. Otherwise a
+    # single missing set flags every set below it as "changed: rank".
+    common = [n for n in plan.source_rank if n in tgt_by_name]
+    tgt_rank = ranked_names((tgt_by_name[n] for n in common), rdef)
+    src_rel = {n: i for i, n in enumerate(common)}
+    tgt_rel = {n: i for i, n in enumerate(sorted(common, key=tgt_rank.__getitem__))}
+
     for name, src_obj in src_by_name.items():
         if name not in tgt_by_name:
             plan.to_create.append(src_obj)
@@ -86,6 +119,8 @@ def build_plan(resource: str, rdef: ResourceDef, source_objs: list[dict],
         tgt_obj = tgt_by_name[name]
         src_norm = _normalize(src_obj, rdef)
         tgt_norm = _normalize(tgt_obj, rdef)
+        if name in src_rel:
+            src_norm["rank"], tgt_norm["rank"] = src_rel[name], tgt_rel[name]
         delta = DeepDiff(tgt_norm, src_norm, ignore_order=True)
         if delta:
             plan.to_update.append((src_obj, tgt_obj, delta))
@@ -168,8 +203,11 @@ def print_sync_summary(
     delete_enabled: bool = False,
     total_deleted: int = 0,
     deletion_aborted: bool = False,
+    result: ApplyResult | None = None,
+    show_hint: bool = True,
 ) -> None:
-    """Print a one-line summary after all resources have been processed."""
+    """Print a one-line summary after all resources have been processed.
+    With --apply, pass `result` so the counts reflect what really succeeded."""
     total_create = sum(len(p.to_create) for p in plans)
     total_update = sum(len(p.to_update) for p in plans)
     total_extra  = sum(len(p.extra_in_target) for p in plans)
@@ -187,15 +225,21 @@ def print_sync_summary(
                 parts.append(red(f"🗑 {total_extra} to delete"))
             else:
                 parts.append(magenta(f"? {total_extra} extra in target"))
-        print(bold("  DRY RUN  ") + "  ".join(parts))
-        if delete_enabled:
+        print(bold("  PLAN  " if not show_hint else "  DRY RUN  ") + "  ".join(parts))
+        if show_hint and delete_enabled:
             print(dim("  Re-run with --apply --delete to push changes and delete extra objects."))
-        else:
+        elif show_hint:
             print(dim("  Re-run with --apply to push changes (use --delete to also remove extra in target)."))
     else:
         parts = []
-        if total_create: parts.append(green(f"✚ {total_create} created"))
-        if total_update: parts.append(yellow(f"~ {total_update} updated"))
+        n_created = result.created if result else total_create
+        n_updated = result.updated if result else total_update
+        if n_created: parts.append(green(f"✚ {n_created} created"))
+        if n_updated: parts.append(yellow(f"~ {n_updated} updated"))
+        if result and result.skipped:
+            parts.append(magenta(f"⏭ {result.skipped} skipped"))
+        if result and result.failed:
+            parts.append(red(f"✖ {result.failed} failed"))
         if delete_enabled:
             if total_deleted:
                 parts.append(red(f"🗑 {total_deleted} deleted"))
